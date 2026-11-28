@@ -219,9 +219,25 @@ function categories(query, source, section) {
     letters.add("t");
   }
   const initials = [...letters].filter((x) => x && /^[a-z]$/.test(x));
-  if (!initials.length || /^\d{4}$/.test(query)) {
-    const year = /^\d{4}$/.test(query) ? query : new Date().getFullYear();
-    return [{ path: perYear(year), year: true }];
+  // The A-Z index can lag behind new releases (and has no usable page for
+  // titles that start with a digit), so the year listings are the only complete
+  // source for recently added titles. They are optional so a missing year page
+  // never marks the whole search as unavailable, and the older year is capped
+  // because newly added titles sit at the top of its listing.
+  const currentYear = new Date().getFullYear();
+  const yearPages = (years) =>
+    years.map((year, index) => ({
+      path: perYear(year),
+      year: true,
+      optional: true,
+      ...(index > 0 ? { maxPage: 6 } : {}),
+    }));
+  const yearOnly = /^\d{4}$/.test(query);
+  if (!initials.length || yearOnly) {
+    const years = yearOnly ? [query] : [currentYear, currentYear - 1];
+    return yearOnly
+      ? [{ path: perYear(query), year: true }]
+      : yearPages(years);
   }
   const lettersPages = initials.map((c) => ({
     path:
@@ -230,7 +246,12 @@ function categories(query, source, section) {
         : "/tamil-movies/" + c + "/",
     year: false,
   }));
-  return [...lettersPages, series];
+  const queryYear = query.match(/(?:^|\s)((?:18|19|20)\d{2})$/)?.[1];
+  return [
+    ...lettersPages,
+    ...yearPages(queryYear ? [queryYear] : [currentYear, currentYear - 1]),
+    series,
+  ];
 }
 
 function pageUrl(source, category, page) {
@@ -455,9 +476,10 @@ export function createProviders(read = readHTML, { listingTtl = 0 } = {}) {
           try {
             const first = await listing(source, category, 1);
             const end = term ? start + size - 1 : start;
-            more ||= first.total > end;
+            const total = Math.min(first.total, category.maxPage || first.total);
+            more ||= total > end;
             const pending = [];
-            for (let n = start; n <= Math.min(first.total, end); n++) {
+            for (let n = start; n <= Math.min(total, end); n++) {
               pending.push(
                 (n === 1
                   ? Promise.resolve(first)
@@ -469,14 +491,14 @@ export function createProviders(read = readHTML, { listingTtl = 0 } = {}) {
                     return result.items;
                   })
                   .catch(() => {
-                    unavailable = true;
+                    if (!category.optional) unavailable = true;
                     return [];
                   }),
               );
             }
             return (await Promise.all(pending)).flat();
           } catch {
-            unavailable = true;
+            if (!category.optional) unavailable = true;
             return [];
           }
         }),

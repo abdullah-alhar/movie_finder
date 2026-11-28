@@ -32,6 +32,65 @@ test("search refreshes listing requests and handles typos, aliases and years", a
   assert.equal(service.calls.filter((url) => url === listing).length, 5);
 });
 
+test("search includes the year listing when the A-Z index is stale", async () => {
+  const currentYear = new Date().getFullYear();
+  const letter = site + "/tamil-atoz-dubbed-movies/s";
+  const year = site + "/tamil-" + currentYear + "-dubbed-movies/";
+  const previous = site + "/tamil-" + (currentYear - 1) + "-dubbed-movies/";
+  const series = site + "/tamil-dubbed-web-series/";
+  const page = (n, total) =>
+    '<span id="currentPage">' + n + '</span><span id="totalPages">' + total + '</span>';
+  const service = fixture({
+    [letter]:
+      page(1, 1) + '<a href="/movie/scene-number-62-movie/">Scene Number 62 (2024)</a>',
+    [year]: page(1, 1) + '<a href="/movie/scene-2026-tamil-movie/">Scene (2026)</a>',
+    [previous]:
+      page(1, 1) + '<a href="/movie/scenic-route-movie/">Scenic Route (2025)</a>',
+    [series]:
+      page(1, 1) + '<a href="/movie/another-web-series/">Another (2026)</a>',
+  });
+  const result = await service.catalogue({ q: "scene", source: "isaidub" });
+  assert.deepEqual(result.items.map((item) => item.title), [
+    "Scene",
+    "Scene Number 62",
+  ]);
+  assert.equal(result.unavailable, false);
+});
+
+test("search finds digit-initial titles in the previous year listing", async () => {
+  const currentYear = new Date().getFullYear();
+  const year = site + "/tamil-" + currentYear + "-dubbed-movies/";
+  const previous = site + "/tamil-" + (currentYear - 1) + "-dubbed-movies/";
+  const series = site + "/tamil-dubbed-web-series/";
+  const page = (n, total, body = "") =>
+    '<span id="currentPage">' +
+    n +
+    '</span><span id="totalPages">' +
+    total +
+    "</span>" +
+    body;
+  const pages = {
+    [year]: page(1, 1, '<a href="/movie/unrelated-movie/">Unrelated (2026)</a>'),
+    [series]: page(1, 1, '<a href="/movie/another-web-series/">Another (2026)</a>'),
+  };
+  for (let n = 1; n <= 6; n++)
+    pages[n === 1 ? previous : previous + "?get-page=" + n] = page(
+      n,
+      20,
+      n === 1
+        ? '<a href="/movie/other-2025-movie/">Other (2025)</a>'
+        : n === 2
+          ? '<a href="/movie/2k-heart-2025-tamil-dubbed-movie/">2K Heart (2025)</a>'
+          : "",
+    );
+  const service = fixture(pages);
+  const result = await service.catalogue({ q: "2k heart", source: "isaidub" });
+  assert.deepEqual(result.items.map((item) => item.title), ["2K Heart"]);
+  assert.equal(result.unavailable, false);
+  assert.ok(service.calls.includes(previous + "?get-page=6"));
+  assert.ok(!service.calls.includes(previous + "?get-page=7"));
+});
+
 test("search continuation fetches only the next window", async () => {
   const listing = site + "/tamil-atoz-dubbed-movies/d";
   function body(n) {
