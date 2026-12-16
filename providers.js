@@ -59,7 +59,7 @@ function publicLookup(host, options, callback) {
 const httpsAgent = new https.Agent({
   keepAlive: true,
   keepAliveMsecs: 30000,
-  maxSockets: 32,
+  maxSockets: 48,
   maxFreeSockets: 10,
   timeout: 5000,
 });
@@ -109,27 +109,41 @@ function requestPage(url, signal) {
   });
 }
 
+const MAX_ACTIVE = 40;
+const MAX_PER_HOST = 16;
 let active = 0;
 const queue = [];
+const hostActive = new Map();
+function dispatch() {
+  for (let i = 0; i < queue.length && active < MAX_ACTIVE; ) {
+    const job = queue[i];
+    if ((hostActive.get(job.host) || 0) < MAX_PER_HOST) {
+      queue.splice(i, 1);
+      job.begin();
+    } else i++;
+  }
+}
 export async function readHTML(address, timeout = 4500) {
   let url = safeURL(address);
   if (!url) throw new Error("Invalid URL");
-  const signal = AbortSignal.timeout(timeout);
-  if (active >= 24) {
-    if (queue.length >= 64) throw new Error("Sources busy");
-    await new Promise((resolve, reject) => {
-      function begin() {
-        signal.removeEventListener("abort", expire);
-        resolve();
-      }
-      function expire() {
-        queue.splice(queue.indexOf(begin), 1);
-        reject(signal.reason);
-      }
-      queue.push(begin);
-      signal.addEventListener("abort", expire, { once: true });
+  const host = url.hostname;
+  if (active >= MAX_ACTIVE || (hostActive.get(host) || 0) >= MAX_PER_HOST) {
+    if (queue.length >= 160) throw new Error("Sources busy");
+    await new Promise((resolve) => {
+      queue.push({
+        host,
+        begin() {
+          active++;
+          hostActive.set(host, (hostActive.get(host) || 0) + 1);
+          resolve();
+        },
+      });
     });
-  } else active++;
+  } else {
+    active++;
+    hostActive.set(host, (hostActive.get(host) || 0) + 1);
+  }
+  const signal = AbortSignal.timeout(timeout);
   try {
     for (let hop = 0; hop < 4; hop++) {
       const result = await requestPage(url, signal);
@@ -140,8 +154,11 @@ export async function readHTML(address, timeout = 4500) {
     }
     throw new Error("Source redirected");
   } finally {
-    if (queue.length) queue.shift()();
-    else active--;
+    active--;
+    const count = (hostActive.get(host) || 1) - 1;
+    if (count > 0) hostActive.set(host, count);
+    else hostActive.delete(host);
+    dispatch();
   }
 }
 
@@ -319,11 +336,7 @@ function mediaFile(url) {
 
 export function createProviders(read = readHTML, { listingTtl = 0 } = {}) {
   const listings = new Map();
-  async function listing(source, category, num) {
-    const address = pageUrl(source, category, num);
-    const key = `${source}:${category.series ? "tv" : "movie"}:${address}`;
-    const cached = listings.get(key);
-    if (cached && cached.expires > Date.now()) return cached.pending;
+  function fetchListing(key, source, category, num, address) {
     const pending = (async () => {
       const { html, url } = await read(address);
       const data = parseListing(html, url, source);
@@ -332,12 +345,26 @@ export function createProviders(read = readHTML, { listingTtl = 0 } = {}) {
     })();
     if (listingTtl > 0) {
       if (listings.size >= 256) listings.delete(listings.keys().next().value);
-      listings.set(key, { pending, expires: Date.now() + listingTtl });
-      pending.catch(() => {
-        if (listings.get(key)?.pending === pending) listings.delete(key);
+      const entry = { pending, expires: Date.now() + listingTtl, settled: false };
+      listings.set(key, entry);
+      pending.then(() => { entry.settled = true; }, () => {
+        if (listings.get(key) === entry) listings.delete(key);
       });
     }
     return pending;
+  }
+  async function listing(source, category, num) {
+    const address = pageUrl(source, category, num);
+    const key = `${source}:${category.series ? "tv" : "movie"}:${address}`;
+    const cached = listings.get(key);
+    if (cached) {
+      if (cached.expires > Date.now()) return cached.pending;
+      if (listingTtl > 0 && cached.settled) {
+        fetchListing(key, source, category, num, address);
+        return cached.pending;
+      }
+    }
+    return fetchListing(key, source, category, num, address);
   }
 
   const seasonChecks = new Map();
@@ -362,7 +389,7 @@ export function createProviders(read = readHTML, { listingTtl = 0 } = {}) {
       }
     })();
     if (seasonChecks.size >= 512) seasonChecks.delete(seasonChecks.keys().next().value);
-    seasonChecks.set(movie.url, { result, until: Date.now() + 120_000 });
+    seasonChecks.set(movie.url, { result, until: Date.now() + 300_000 });
     return result;
   }
 
@@ -379,8 +406,8 @@ export function createProviders(read = readHTML, { listingTtl = 0 } = {}) {
     const replacements = new Map();
     const groups = [...candidates.values()].filter(group =>
       group.length >= 2 && group.length <= 8);
-    for (let i = 0; i < groups.length; i += 3) {
-      await Promise.all(groups.slice(i, i + 3).map(async group => {
+    for (let i = 0; i < groups.length; i += 16) {
+      await Promise.all(groups.slice(i, i + 16).map(async group => {
         const entries = await Promise.all(group.map(async item => ({
           item,
           seasons: await seasonNumbers(item),
@@ -403,41 +430,191 @@ export function createProviders(read = readHTML, { listingTtl = 0 } = {}) {
   }
 
   const directories = new Map();
+  function startDirectory(key, source, category, firstPage) {
+    // Compare adjacent provider pages before choosing the canonical card.
+    const result = (async () => {
+      const first = await listing(source, category, 1);
+      let incomplete = false;
+      const pages = new Map();
+      for (let n = firstPage; n <= Math.min(firstPage + 11, first.total); n++) {
+        pages.set(n, (n === 1 ? Promise.resolve(first) : listing(source, category, n))
+          .then(data => {
+            if (data.current !== n) throw new Error("Unexpected page");
+            return data.items;
+          })
+          .catch(() => {
+            incomplete = true;
+            return [];
+          }));
+      }
+      const groups = await Promise.all(pages.values());
+      return { pages, all: groups.flat(), total: first.total, incomplete };
+    })();
+    if (directories.size >= 64) directories.delete(directories.keys().next().value);
+    const entry = { result, until: Date.now() + 300_000, settled: false };
+    directories.set(key, entry);
+    result.then(data => {
+      entry.settled = true;
+      if (data.incomplete && directories.get(key) === entry) directories.delete(key);
+    }, () => {
+      if (directories.get(key) === entry) directories.delete(key);
+    });
+    return result;
+  }
   async function seriesDirectory(source, category, start) {
     // Compare adjacent provider pages before choosing the canonical card.
     const firstPage = Math.floor((start - 1) / 12) * 12 + 1;
     const key = `${origins[source]}:${firstPage}`;
     const cached = directories.get(key);
-    let result = cached?.until > Date.now() ? cached.result : null;
-    if (!result) {
-      result = (async () => {
-        const first = await listing(source, category, 1);
-        let incomplete = false;
-        const pages = new Map();
-        for (let n = firstPage; n <= Math.min(firstPage + 11, first.total); n++) {
-          pages.set(n, (n === 1 ? Promise.resolve(first) : listing(source, category, n))
-            .then(data => {
-              if (data.current !== n) throw new Error("Unexpected page");
-              return data.items;
-            })
-            .catch(() => {
-              incomplete = true;
-              return [];
-            }));
-        }
-        const groups = await Promise.all(pages.values());
-        return { pages, all: groups.flat(), total: first.total, incomplete };
-      })();
-      if (directories.size >= 64) directories.delete(directories.keys().next().value);
-      directories.set(key, { result, until: Date.now() + 60_000 });
-      result.then(data => {
-        if (data.incomplete && directories.get(key)?.result === result) directories.delete(key);
-      }, () => {
-        if (directories.get(key)?.result === result) directories.delete(key);
-      });
+    let result;
+    if (cached) {
+      result = cached.result;
+      if (cached.until <= Date.now() && cached.settled)
+        startDirectory(key, source, category, firstPage);
+    } else {
+      result = startDirectory(key, source, category, firstPage);
     }
     const data = await result;
     return { ...data, items: await data.pages.get(start) || [] };
+  }
+
+  const releaseCatalogues = new Map();
+  const RELEASE_TTL = 300_000;
+  function createReleaseState(sources) {
+    const currentYear = new Date().getFullYear();
+    const list = [];
+    for (const source of sources) {
+      categories("", source, "").forEach((category, index) => {
+        list.push({
+          source,
+          category,
+          index,
+          maxYear: currentYear - index,
+          nextPage: 1,
+          total: null,
+          done: false,
+        });
+      });
+    }
+    return {
+      categories: list,
+      catIndex: 0,
+      items: [],
+      unavailable: false,
+      complete: false,
+      lock: Promise.resolve(),
+      result: [],
+      settled: false,
+      ok: false,
+      until: Infinity,
+    };
+  }
+  async function fetchNextReleasePage(state) {
+    while (state.catIndex < state.categories.length) {
+      const cat = state.categories[state.catIndex];
+      if (cat.done) {
+        state.catIndex++;
+        continue;
+      }
+      if (cat.total !== null && cat.nextPage > cat.total) {
+        cat.done = true;
+        state.catIndex++;
+        continue;
+      }
+      const page = cat.nextPage;
+      let data;
+      try {
+        data = await listing(cat.source, cat.category, page);
+        if (data.current !== page) throw new Error("Unexpected page");
+      } catch {
+        if (cat.index === 0 || page > 1) state.unavailable = true;
+        if (page === 1 || cat.total === null) {
+          cat.done = true;
+          state.catIndex++;
+        } else {
+          cat.nextPage = page + 1;
+          if (cat.nextPage > cat.total) {
+            cat.done = true;
+            state.catIndex++;
+          }
+        }
+        continue;
+      }
+      if (page === 1) cat.total = data.total;
+      for (const item of data.items) state.items.push(item);
+      cat.nextPage = page + 1;
+      if (cat.nextPage > cat.total) {
+        cat.done = true;
+        state.catIndex++;
+      }
+      if (state.catIndex >= state.categories.length) state.complete = true;
+      return true;
+    }
+    state.complete = true;
+    return false;
+  }
+  async function buildReleaseResult(state, end) {
+    if (state.settled && state.result.length >= end)
+      return { items: state.result, unavailable: state.unavailable, complete: state.complete };
+    while (true) {
+      const unique = new Map();
+      for (const item of state.items)
+        if (!unique.has(item.url)) unique.set(item.url, item);
+      const sorted = [...unique.values()].sort((a, b) => b.year - a.year);
+      let ready = state.complete;
+      if (!ready && sorted.length >= end) {
+        const cutoff = sorted[end - 1].year;
+        let maxUnseen = -Infinity;
+        for (let i = state.catIndex; i < state.categories.length; i++) {
+          const cat = state.categories[i];
+          if (!cat.done) maxUnseen = Math.max(maxUnseen, cat.maxYear);
+        }
+        ready = cutoff >= maxUnseen;
+      }
+      if (ready) {
+        const items = await groupSeries(sorted);
+        items.sort((a, b) => b.year - a.year);
+        if (state.complete || items.length >= end) {
+          state.result = items;
+          state.settled = true;
+          state.ok = !state.unavailable;
+          state.until = state.unavailable ? 0 : Date.now() + RELEASE_TTL;
+          return { items, unavailable: state.unavailable, complete: state.complete };
+        }
+      }
+      if (!(await fetchNextReleasePage(state))) continue;
+    }
+  }
+  function runRelease(state, end) {
+    const task = state.lock.then(() => buildReleaseResult(state, end));
+    state.lock = task.catch(() => {});
+    return task;
+  }
+  async function releaseCatalogue(sources, end = 24) {
+    const key = JSON.stringify(sources.map(source => origins[source]));
+    const cached = releaseCatalogues.get(key);
+    if (cached) {
+      if (!cached.settled || cached.until > Date.now())
+        return runRelease(cached, end);
+      if (cached.ok && cached.result.length >= end) {
+        const stale = {
+          items: cached.result,
+          unavailable: cached.unavailable,
+          complete: cached.complete,
+        };
+        const fresh = createReleaseState(sources);
+        if (releaseCatalogues.size >= 8)
+          releaseCatalogues.delete(releaseCatalogues.keys().next().value);
+        releaseCatalogues.set(key, fresh);
+        runRelease(fresh, end).catch(() => {});
+        return stale;
+      }
+    }
+    const fresh = createReleaseState(sources);
+    if (releaseCatalogues.size >= 8)
+      releaseCatalogues.delete(releaseCatalogues.keys().next().value);
+    releaseCatalogues.set(key, fresh);
+    return runRelease(fresh, end);
   }
 
   async function catalogue({
@@ -447,6 +624,7 @@ export function createProviders(read = readHTML, { listingTtl = 0 } = {}) {
     page = 1,
     scan = 1,
     suggest = false,
+    sort = "latest",
     limitPages = suggest ? 2 : 12,
   } = {}) {
     const term = normalize(String(q).slice(0, 120));
@@ -460,6 +638,19 @@ export function createProviders(read = readHTML, { listingTtl = 0 } = {}) {
       : Math.min(500, Math.max(1, parseInt(page) || 1));
     let unavailable = false,
       more = false;
+    if (!term && !category && sort === "release-year") {
+      const end = start * 24;
+      const data = await releaseCatalogue(sources, end);
+      const pages = data.complete
+        ? Math.ceil(data.items.length / 24)
+        : Math.max(start, Math.ceil(data.items.length / 24));
+      return {
+        items: data.items.slice((start - 1) * 24, end),
+        pages,
+        more: data.items.length > end || !data.complete,
+        unavailable: data.unavailable,
+      };
+    }
     if (!term && category === "series") {
       const dirs = await Promise.all(sources.map(source =>
         seriesDirectory(source, categories(term, source, category)[0], start)
@@ -470,38 +661,65 @@ export function createProviders(read = readHTML, { listingTtl = 0 } = {}) {
       const pages = Math.max(1, ...dirs.map(dir => dir.total));
       return { items, pages, more: start < pages, unavailable: dirs.some(dir => dir.incomplete) };
     }
+    let browseYear = 0;
+    let browsePage = start;
+    const browseFirst = new Map();
+    if (!term) {
+      const readFirst = async (source, index) => {
+        const list = categories(term, source, category)[index];
+        const result = await listing(source, list, 1)
+          .then(data => data.current === 1 ? data : null)
+          .catch(() => null);
+        browseFirst.set(source + list.path, result);
+        return result;
+      };
+      const current = await Promise.all(sources.map(source => readFirst(source, 0)));
+      const currentTotal = Math.max(...current.map(result => result?.total ?? 0));
+      unavailable = current.some(result => !result);
+      if (start > currentTotal) {
+        browseYear = 1;
+        browsePage = start - currentTotal;
+      } else if (start === currentTotal && start < 500) {
+        const previous = await Promise.all(sources.map(source => readFirst(source, 1)));
+        more = previous.some(Boolean);
+      }
+    }
     const groups = await Promise.all(
       sources.flatMap((source) =>
-        categories(term, source, category).map(async (category) => {
-          try {
-            const first = await listing(source, category, 1);
-            const end = term ? start + size - 1 : start;
-            const total = Math.min(first.total, category.maxPage || first.total);
-            more ||= total > end;
-            const pending = [];
-            for (let n = start; n <= Math.min(total, end); n++) {
-              pending.push(
-                (n === 1
-                  ? Promise.resolve(first)
-                  : listing(source, category, n)
-                )
-                  .then((result) => {
-                    if (result.current !== n)
-                      throw new Error("Unexpected page");
-                    return result.items;
-                  })
-                  .catch(() => {
-                    if (!category.optional) unavailable = true;
-                    return [];
-                  }),
-              );
+        categories(term, source, category)
+          .slice(term ? 0 : browseYear, term ? undefined : browseYear + 1)
+          .map(async (category) => {
+            try {
+              const key = source + category.path;
+              const first = browseFirst.has(key) ? browseFirst.get(key) : await listing(source, category, 1);
+              if (!first) return [];
+              const end = term ? start + size - 1 : browsePage;
+              const total = term ? Math.min(first.total, category.maxPage || first.total) : first.total;
+              more ||= total > end && (term || start < 500);
+              const pending = [];
+              for (let n = browsePage; n <= Math.min(total, end); n++) {
+                pending.push(
+                  (n === 1
+                    ? Promise.resolve(first)
+                    : listing(source, category, n)
+                  )
+                    .then((result) => {
+                      if (result.current !== n)
+                        throw new Error("Unexpected page");
+                      return result.items;
+                    })
+                    .catch(() => {
+                      if (!term || !category.optional) unavailable = true;
+                      return [];
+                    }),
+                );
+              }
+              return (await Promise.all(pending)).flat();
+            } catch {
+              if (!category.optional) unavailable = true;
+              return [];
             }
-            return (await Promise.all(pending)).flat();
-          } catch {
-            if (!category.optional) unavailable = true;
-            return [];
-          }
-        }),
+          }),
       ),
     );
     const unique = new Map();
@@ -769,4 +987,4 @@ export function createProviders(read = readHTML, { listingTtl = 0 } = {}) {
   }
   return { catalogue, options, preview, resolveMedia };
 }
-export const { catalogue, options, preview, resolveMedia } = createProviders(readHTML, { listingTtl: 15_000 });
+export const { catalogue, options, preview, resolveMedia } = createProviders(readHTML, { listingTtl: 60_000 });

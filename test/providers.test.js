@@ -15,6 +15,66 @@ function fixture(pages) {
   return { ...services, calls };
 }
 
+test("browse follows listing order and finishes current-year pages first", async () => {
+  const year = new Date().getFullYear();
+  const current = site + "/tamil-" + year + "-dubbed-movies/";
+  const previous = site + "/tamil-" + (year - 1) + "-dubbed-movies/";
+  const pagination = (page, total) =>
+    '<span id="currentPage">' + page + '</span><span id="totalPages">' + total + '</span>';
+  const service = fixture({
+    [current]: pagination(1, 2) +
+      `<a href="/movie/bloodlines/">Bloodlines (${year})</a><a href="/movie/maya/">Maya (2015)</a>`,
+    [current + "?get-page=2"]: pagination(2, 2) +
+      `<a href="/movie/scene/">Scene (${year})</a>`,
+    [previous]: `<a href="/movie/older/">Older (${year - 1})</a>`,
+  });
+  const browse = (page) => service.catalogue({ source: "isaidub", page });
+  const first = await browse(1);
+  assert.deepEqual(first.items.map(item => item.title), ["Bloodlines", "Maya"]);
+  assert.equal(first.more, true);
+  assert.deepEqual(service.calls, [current]);
+  const second = await browse(2);
+  assert.deepEqual(second.items.map(item => item.title), ["Scene"]);
+  assert.equal(second.more, true);
+  const third = await browse(3);
+  assert.deepEqual(third.items.map(item => item.title), ["Older"]);
+  assert.equal(third.more, false);
+});
+
+test("release-year browse sorts across provider pages and reuses the ordered catalogue", async () => {
+  const year = new Date().getFullYear();
+  const site = "https://moviezda.co";
+  const current = site + "/tamil-" + year + "-movies/";
+  const previous = site + "/tamil-" + (year - 1) + "-movies/";
+  const row = (name, releaseYear) =>
+    `<a href="/${name}-movie/">${name} (${releaseYear})</a>`;
+  const pages = {
+    [current]: '<span id="totalPages">2</span>' + row("maya", 2015) +
+      Array.from({ length: 23 }, (_, i) => row("new-" + i, year)).join(""),
+    [current + "?page=2"]: '<span id="currentPage">2</span><span id="totalPages">2</span>' +
+      row("anbil-avan", year) + row("new-last", year),
+    [previous]: row("konjam-kadhal", year - 1),
+  };
+  const service = fixture(pages);
+  const browse = (page, sort) => service.catalogue({ source: "moviezda", page, sort });
+  assert.equal((await browse(1)).items[0].title, "maya");
+  assert.deepEqual(service.calls, [current]);
+  service.calls.length = 0;
+  const first = await browse(1, "release-year");
+  const second = await browse(2, "release-year");
+  assert.equal(first.items.length, 24);
+  assert.equal(first.items[0].title, "new-0");
+  assert.equal(first.items.at(-1).title, "anbil-avan");
+  assert.equal(first.more, true);
+  assert.deepEqual(second.items.map(item => item.title), ["new-last", "konjam-kadhal", "maya"]);
+  assert.equal(second.more, false);
+  assert.deepEqual(new Set(service.calls), new Set([current, previous, current + "?page=2"]));
+  assert.equal(service.calls.length, 3);
+  delete pages[current + "?page=2"];
+  const incomplete = await fixture(pages).catalogue({ source: "moviezda", sort: "release-year" });
+  assert.equal(incomplete.unavailable, true);
+});
+
 test("search refreshes listing requests and handles typos, aliases and years", async () => {
   const listing = site + "/tamil-atoz-dubbed-movies/d";
   const service = fixture({

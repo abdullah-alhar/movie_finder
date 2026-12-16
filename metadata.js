@@ -361,10 +361,13 @@ export function createMetadata({ read = readRemote, env = process.env } = {}) {
       image: best.i.imageUrl.replace(/(?:\._V1_[^/]*)?\.jpg$/i, "._V1_FMjpg_UX1000_.jpg") };
   }
   const artCache = new Map();
+  const ART_HIT_TTL = 12 * 60 * 60_000;
+  const ART_MISS_TTL = 5 * 60_000;
   async function artwork(title, year, kind = "movie") {
     const cacheKey = [title, year, kind].join(':').toLowerCase();
-    if (artCache.has(cacheKey)) return artCache.get(cacheKey);
-    const res = await (async () => {
+    const cached = artCache.get(cacheKey);
+    if (cached && cached.until > Date.now()) return cached.promise;
+    const promise = (async () => {
       try {
         const info = await lookup({ title, year, kind });
         if (info?.image) return info;
@@ -413,11 +416,17 @@ export function createMetadata({ read = readRemote, env = process.env } = {}) {
         return null;
       });
     })();
-    if (res) {
-      if (artCache.size > 500) artCache.delete(artCache.keys().next().value);
-      artCache.set(cacheKey, res);
+    if (artCache.size >= 500) artCache.delete(artCache.keys().next().value);
+    const entry = { promise, until: Infinity };
+    artCache.set(cacheKey, entry);
+    try {
+      const res = await promise;
+      entry.until = Date.now() + (res ? ART_HIT_TTL : ART_MISS_TTL);
+      return res;
+    } catch (error) {
+      if (artCache.get(cacheKey) === entry) artCache.delete(cacheKey);
+      throw error;
     }
-    return res;
   }
   async function trailer({ title, year }) {
     const key = normalize(title) + ":" + year;

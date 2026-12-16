@@ -1,4 +1,4 @@
-import { $, icon, esc, movieUrl, card, section, choice, json, skeletonGrid, skeletonHero, toast } from './ui.js';
+import { $, icon, esc, movieUrl, card, section, choice, json, artwork, skeletonGrid, skeletonHero, toast } from './ui.js';
 import { showDetail } from './detail.js';
 import { initPlayer, renderContinueWatching } from './player.js';
 
@@ -6,10 +6,12 @@ const main   = $('#main');
 const params = new URLSearchParams(location.search);
 const q      = (params.get('q') || '').trim();
 const source = params.get('source') || '';
-const sort   = params.get('sort') || 'latest';
 const isDetail   = location.pathname.startsWith('/movie/');
 const isSeries   = location.pathname === '/series';
-const isDiscover = (location.pathname === '/' || location.pathname === '') && !q && !params.has('sort') && !params.has('page');
+const isDiscoverPath = location.pathname === '/' || location.pathname === '';
+const isDiscover = isDiscoverPath && !q && !params.has('sort') && !params.has('page');
+const sort   = params.get('sort') === 'title' ? 'title' :
+  (isDiscoverPath || location.pathname === '/movies') && !q && !params.has('sort') ? 'release-year' : 'latest';
 
 // Mark active nav
 const isSearch = location.pathname === '/search';
@@ -125,6 +127,54 @@ function buildHeroSlideshow(items) {
   const slidesWrap = document.createElement('div');
   slidesWrap.className = 'hero-slides-track';
 
+  function hydrateSlide(slide, item) {
+    if (!slide || !item?.title || slide.dataset.hydrated) return;
+    slide.dataset.hydrated = '1';
+    // Fetch live metadata (backdrop, real rating, real plot synopsis)
+    artwork(item.title, item.year, item.kind).then(artData => {
+      if (!artData) return;
+      // 1. High-res backdrop or poster
+      const bgUrl = artData.backdrop || artData.image;
+      if (bgUrl && /^https:\/\//.test(bgUrl)) {
+        let img = slide.querySelector('.hero-bg-img');
+        if (!img) {
+          img = document.createElement('img');
+          img.className = 'hero-bg-img';
+          img.alt = '';
+          slide.querySelector('.hero-bg-holder').prepend(img);
+        }
+        img.src = bgUrl;
+      }
+
+      // 2. Real IMDb / TMDB rating
+      const ratingEl = slide.querySelector('.hero-rating');
+      if (ratingEl && artData.rating) {
+        const score = Number(artData.rating).toFixed(1);
+        ratingEl.textContent = `★ ${score}`;
+        ratingEl.style.display = 'inline-flex';
+        ratingEl.title = `${artData.source || 'TMDB'} Rating ${score}/10`;
+        if (!ratingEl.nextElementSibling || !ratingEl.nextElementSibling.classList.contains('dot')) {
+          const dot = document.createElement('span');
+          dot.className = 'dot';
+          dot.textContent = '·';
+          ratingEl.after(dot);
+        }
+      }
+
+      // 3. Real story overview / synopsis
+      const descEl = slide.querySelector('.hero-desc');
+      if (descEl && artData.overview) {
+        descEl.textContent = artData.overview;
+      }
+
+      // 4. Genres if available
+      const kindEl = slide.querySelector('.hero-kind-label');
+      if (kindEl && artData.genres?.length) {
+        kindEl.textContent = artData.genres.slice(0, 2).join(' · ');
+      }
+    }).catch(() => {});
+  }
+
   featured.forEach((item, idx) => {
     const slide = document.createElement('div');
     slide.inert = idx !== 0;
@@ -159,57 +209,8 @@ function buildHeroSlideshow(items) {
       </div>
     `;
 
-    // Fetch live metadata (backdrop, real rating, real plot synopsis)
-    if (item.title) {
-      json('/poster-artwork?' + new URLSearchParams({
-        title: item.title,
-        year: item.year || '',
-        kind: item.kind || 'movie'
-      })).then(artData => {
-        if (!artData) return;
-        // 1. High-res backdrop or poster
-        const bgUrl = artData.backdrop || artData.image;
-        if (bgUrl && /^https:\/\//.test(bgUrl)) {
-          let img = slide.querySelector('.hero-bg-img');
-          if (!img) {
-            img = document.createElement('img');
-            img.className = 'hero-bg-img';
-            img.alt = '';
-            slide.querySelector('.hero-bg-holder').prepend(img);
-          }
-          img.src = bgUrl;
-        }
-
-        // 2. Real IMDb / TMDB rating
-        const ratingEl = slide.querySelector('.hero-rating');
-        if (ratingEl && artData.rating) {
-          const score = Number(artData.rating).toFixed(1);
-          ratingEl.textContent = `★ ${score}`;
-          ratingEl.style.display = 'inline-flex';
-          ratingEl.title = `${artData.source || 'TMDB'} Rating ${score}/10`;
-          if (!ratingEl.nextElementSibling || !ratingEl.nextElementSibling.classList.contains('dot')) {
-            const dot = document.createElement('span');
-            dot.className = 'dot';
-            dot.textContent = '·';
-            ratingEl.after(dot);
-          }
-        }
-
-        // 3. Real story overview / synopsis
-        const descEl = slide.querySelector('.hero-desc');
-        if (descEl && artData.overview) {
-          descEl.textContent = artData.overview;
-        }
-
-        // 4. Genres if available
-        const kindEl = slide.querySelector('.hero-kind-label');
-        if (kindEl && artData.genres?.length) {
-          kindEl.textContent = artData.genres.slice(0, 2).join(' · ');
-        }
-      }).catch(() => {});
-    }
-
     slidesWrap.appendChild(slide);
+    if (idx === 0) hydrateSlide(slide, item);
   });
 
   const navWrap = document.createElement('div');
@@ -241,6 +242,7 @@ function buildHeroSlideshow(items) {
 
     slides[current].classList.add('active');
     slides[current].inert = false;
+    hydrateSlide(slides[current], featured[current]);
   }
 
   function startAuto() {

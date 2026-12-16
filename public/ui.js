@@ -44,6 +44,17 @@ export async function json(url, signal) {
   return response.json();
 }
 
+const artworkRequests = new Map();
+export function artwork(title, year, kind) {
+  const url = '/poster-artwork?' + new URLSearchParams({
+    title, year: year || '', kind: kind || 'movie',
+  });
+  if (!artworkRequests.has(url)) {
+    artworkRequests.set(url, json(url).catch(() => ({})));
+  }
+  return artworkRequests.get(url);
+}
+
 let toastTimer;
 export function toast(message) {
   const node = $('#toast');
@@ -137,11 +148,9 @@ export function card(item, index = 6) {
 
   if (/^\/movie\//.test(item.url || '')) {
     let active = false;
-    let preview, artwork;
+    let preview, artData;
     const getPreview = () => preview ||= json(item.url + '/preview').catch(() => ({}));
-    const getArtwork = () => artwork ||= json('/poster-artwork?' + new URLSearchParams({
-      title: item.title, year: item.year || '', kind: item.kind || 'movie',
-    }));
+    const getArtwork = () => artData ||= artwork(item.title, item.year, item.kind);
 
     async function loadPoster(lookup, key) {
       const src = safeImage((await lookup())[key]);

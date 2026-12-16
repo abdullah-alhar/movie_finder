@@ -198,6 +198,26 @@ test("grouped series keeps seasons, episode numbers, and playable qualities sepa
   assert.equal(playback.headers.get("location"), "https://example.org/season-two.mp4");
 });
 
+test("release-year sorting is forwarded for browse pages only", async (t) => {
+  const calls = [];
+  const server = createApp({
+    ...services,
+    catalogue: async (params) => {
+      calls.push(params);
+      return { items: [], pages: 3, more: true };
+    },
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((done) => server.close(done)));
+  const url = `http://127.0.0.1:${server.address().port}/api/catalogue?sort=release-year`;
+  const browse = await (await fetch(url + "&page=2")).json();
+  assert.equal(browse.pages, 3);
+  assert.equal(calls[0].sort, "release-year");
+  assert.equal(calls[0].page, 2);
+  await (await fetch(url + "&q=dune")).json();
+  assert.equal(calls[1].sort, "latest");
+});
+
 test("catalogue, bookmarks, playback and downloads use compatible signed links", async (t) => {
   const server = createApp(services).listen(0, "127.0.0.1");
   await once(server, "listening");

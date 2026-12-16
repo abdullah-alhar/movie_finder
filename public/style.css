@@ -1634,10 +1634,12 @@ body {
 .filter-pill { padding: 9px 17px; border-radius: 999px; background: rgba(255,255,255,.045); }
 .filter-pill.active { box-shadow: 0 4px 16px rgba(168,199,250,.16); }
 @media (max-width: 760px) {
+  .topbar { -webkit-backdrop-filter: none; backdrop-filter: none; }
   .topbar-inner { gap: 10px; }
   .wordmark img { width: 28px; height: 28px; }
   .wordmark { font-size: 18px; }
 }
+@media (max-width: 760px), (pointer: coarse) { #query { font-size: 16px; } }
 @media (max-width: 600px) {
   .shell { padding-top: calc(var(--topbar) + 12px); padding-bottom: 32px; }
   .section { padding-inline: 16px; }

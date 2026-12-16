@@ -20,6 +20,10 @@ Leave changes in the working tree for the owner to review. Never stage, commit, 
 
 The lead assigns one owner per file and records the shared interface before parallel edits. Each specialist reports changed paths, checks actually run, results and unresolved dependencies. If another agent edits an assigned file, pause edits to that file and coordinate with the lead. Use the smallest team the task needs.
 
+## Local servers
+
+Before starting a local server, kill any existing AfterShow `node server.js` processes. Run at most one local server at a time on its default port (`5050`); do not start extra servers on alternate ports. When work or testing is finished, kill the server you started and verify no leftover process remains.
+
 ## AfterShow implementation
 
 Inspect the existing stack before making changes. Follow existing movie IDs, routes, data sources and component conventions. Keep credentials out of client bundles and logs. Preserve stored user data through migrations. For performance changes, capture a comparable baseline and repeat the same measurement after the change. Verify the requested flow and its most relevant failure case.

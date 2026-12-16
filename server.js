@@ -202,7 +202,13 @@ export function createApp(
       index: false,
       dotfiles: "deny",
       setHeaders: (res, path) => {
-        if (!path.endsWith(".html")) res.setHeader("Cache-Control", "public, max-age=60");
+        if (path.endsWith(".html")) return;
+        res.setHeader(
+          "Cache-Control",
+          /\.(?:css|js)$/.test(path)
+            ? "public, max-age=3600, stale-while-revalidate=86400"
+            : "public, max-age=86400, stale-while-revalidate=604800",
+        );
       },
     }),
   );
@@ -282,7 +288,8 @@ export function createApp(
       source: Object.hasOwn(origins, req.query.source) ? req.query.source : "",
       page: number(req.query.page, 500),
       scan: number(req.query.scan, 42),
-      sort: req.query.sort === "title" ? "title" : "latest",
+      sort: req.query.sort === "title" ? "title" :
+        !q && !suggest && req.query.sort === "release-year" ? "release-year" : "latest",
     };
     if (suggest && q.length < 2)
       return res.json({ items: [], available: true });
@@ -296,7 +303,7 @@ export function createApp(
       data.items.sort((a, b) => a.title.localeCompare(b.title));
     
     // Include approved curated links from PostgreSQL.
-    if (!params.source && !params.category) {
+    if (!params.source && !params.category && params.sort !== "release-year") {
       const customLinks = process.env.EXPRESS_DATABASE_URL
         ? await loadConfig({ cachedOnly: true }).then(config => config.customLinks ?? [])
         : [];

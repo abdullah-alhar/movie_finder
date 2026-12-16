@@ -37,20 +37,34 @@ function fmtTime(s) {
 }
 
 /* ─── Init Video.js 10 player + in-player quality ─────────────────────────── */
+let videoJsPromise;
+function loadVideoJs() {
+  if (!videoJsPromise) {
+    videoJsPromise = import('https://cdn.jsdelivr.net/npm/@videojs/cdn@10.4.0/video.js')
+      .catch(error => { videoJsPromise = undefined; throw error; });
+  }
+  return videoJsPromise;
+}
+
 export function initPlayer() {
   const videoWrap = document.querySelector('.video-wrap');
   const video     = videoWrap?.querySelector('video');
   if (!video || video.dataset.vjs10) return;
   video.dataset.vjs10 = '1';
 
-  /* Wait for Video.js 10 custom elements to be defined */
-  const tryWrap = () => {
-    if (!customElements.get('video-player') || !customElements.get('video-skin')) {
-      return setTimeout(tryWrap, 80);
-    }
-    doWrap(video, videoWrap);
-  };
-  tryWrap();
+  loadVideoJs().then(() => {
+    if (!videoWrap.isConnected) return;
+    /* Wait for Video.js 10 custom elements to be defined */
+    let attempts = 0;
+    const tryWrap = () => {
+      if (!customElements.get('video-player') || !customElements.get('video-skin')) {
+        if (++attempts < 100) setTimeout(tryWrap, 80);
+        return;
+      }
+      doWrap(video, videoWrap);
+    };
+    tryWrap();
+  }).catch(() => { delete video.dataset.vjs10; });
 }
 
 function doWrap(video, videoWrap) {
